@@ -24,7 +24,6 @@ from langchain_core.chat_history import BaseChatMessageHistory
 from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_community.chat_message_histories import ChatMessageHistory
 from rank_bm25 import BM25Okapi
-import jieba
 #初始向量库
 embeddings_model=HuggingFaceEmbeddings(
     model_name="C:/Users/24005/.cache/modelscope/models/BAAI--bge-m3/snapshots/master",
@@ -60,12 +59,27 @@ splitter=RecursiveCharacterTextSplitter(
     chunk_overlap=300
 )
 docs_splitter=splitter.split_documents(all_docs)
-#构建向量库
-db=Chroma.from_documents(
-    documents=docs_splitter,
-    embedding=embeddings_model,
+#构建向量库：库中片段与当前分块完全一致时直接复用，否则清空后重建
+#（更换嵌入模型后需删除 chroma_db_agentic 目录再重启）
+db=Chroma(
+    embedding_function=embeddings_model,
     persist_directory="./chroma_db_agentic"
 )
+existing=db.get(include=["metadatas","documents"])
+existing_chunks=sorted(
+    (metadata.get("source"),content)
+    for metadata,content in zip(existing["metadatas"],existing["documents"])
+)
+current_chunks=sorted(
+    (doc.metadata.get("source"),doc.page_content) for doc in docs_splitter
+)
+if existing_chunks==current_chunks:
+    print("向量库与数据一致，直接复用")
+else:
+    print("向量库与数据不一致，正在重建…")
+    if existing["ids"]:
+        db.delete(ids=existing["ids"])
+    db.add_documents(docs_splitter)
 base_retriever=db.as_retriever(search_kwargs={"k":10})
 compress=ContextualCompressionRetriever(
     base_retriever=base_retriever,
@@ -79,7 +93,7 @@ def get_session_history(session_id:str):
     return store[session_id]
 #元数据过滤的检索
 def filtered_retriever(input_dict:str):
-    query=input_dict["question"]
+    query=input_dict["prompt_template"]
     filter_condition=input_dict.get("filter")
     if filter_condition is not None:
         rew_docs=db.similarity_search(query,k=10,filter=filter_condition)
@@ -144,7 +158,7 @@ history_chain=RunnableWithMessageHistory(
 if __name__=="__main__":
     print("===== 进阶Agentic-RAG（查询改写+BGE重排+溯源+空检索兜底+会话记忆），输入exit退出 =====")
     print("指令示例：")
-    print("  #filter source=./data/test.txt  只检索该文件")
+    print("  #filter source=data\\faq_rag.csv  只检索该文件")
     print("  #filter clear 取消过滤")
     session_id="chat001"
     current_cond=None
@@ -159,16 +173,18 @@ if __name__=="__main__":
         if q.startswith("#filter"):
             parts=q.split(" ",1)
             if len(parts)<2:
-                print("格式错误！示例：#filter source=./data/test.txt")
+                print("格式错误！示例：#filter source=data\\faq_rag.csv")
                 continue
             cond=parts[1]
-            if cond=="clear_filter":
+            if cond in ("clear","clear_filter"):
                 current_cond=None
                 print("已取消元数据过滤")
-            else:
-                k,v=cond.split("=")
+            elif "=" in cond:
+                k,v=cond.split("=",1)
                 current_cond={k:v}
                 print(f"过滤条件已设置:{current_cond}")
+            else:
+                print("格式错误！示例：#filter source=data\\faq_rag.csv")
             continue
         resp=history_chain.stream({"question":q,"filter":current_cond},config={"configurable":{"session_id":session_id}})
         for chunk in resp:
