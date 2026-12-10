@@ -1,4 +1,4 @@
-# CLAUDE.md（项目说明）
+# README.md（项目说明）
 
 本文件为在该项目中使用 Claude Code 提供指导。
 
